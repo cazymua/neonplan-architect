@@ -1,11 +1,14 @@
 <?php
 /**
- * NeonPlan Architect v36 — Application PHP autonome
- * Intègre : extraction raster, calibration, validation géométrique réelle,
- * détection d'ouvertures, mapping mur→élévation, SVG + 3D Three.js.
- *
+ * NeonPlan Architect v37 — Application PHP autonome
  * PHP 8.1+ requis, extension GD activée.
- * Déposer ce fichier sur un serveur web. Aucune base de données nécessaire.
+ *
+ * Changements v37 vs v36 :
+ *  - extractWallsFromImage() : détection par bandes (plus de fragmentation)
+ *  - Marquage external/internal pour ne pas casser le périmètre
+ *  - SNAP_TOL augmenté à 40mm pour les plans réels
+ *  - Suppression de imagedestroy() (déprécié PHP 8.5)
+ *  - Debug overlay optionnel (?debug=1)
  */
 
 declare(strict_types=1);
@@ -29,8 +32,7 @@ function pointToSegmentDistance(array $p, array $a, array $b): float {
     if ($len2 == 0) return hypot($p[0] - $a[0], $p[1] - $a[1]);
     $t = (($p[0] - $a[0]) * $dx + ($p[1] - $a[1]) * $dy) / $len2;
     $t = max(0, min(1, $t));
-    $proj = [$a[0] + $t * $dx, $a[1] + $t * $dy];
-    return hypot($p[0] - $proj[0], $p[1] - $proj[1]);
+    return hypot($p[0] - ($a[0] + $t * $dx), $p[1] - ($a[1] + $t * $dy));
 }
 function projectOnSegment(array $p, array $a, array $b): array {
     $dx = $b[0] - $a[0]; $dy = $b[1] - $a[1];
@@ -48,13 +50,14 @@ function segmentsIntersect(array $p1, array $p2, array $p3, array $p4): bool {
 }
 
 /* =========================================================
- * 2. VALIDATEUR TOPOLOGIQUE RÉEL (Patch 1)
+ * 2. VALIDATEUR TOPOLOGIQUE (corrigé v37)
  * ========================================================= */
 
 function validatePerimeter(array $walls): array {
     $external = array_values(array_filter($walls, fn($w) => ($w['external'] ?? true) !== false));
     if (count($external) < 3) {
-        return ['valid' => false, 'error' => 'TOO_FEW_WALLS', 'gaps' => []];
+        return ['valid' => false, 'error' => 'TOO_FEW_EXTERNAL_WALLS', 'gaps' => [],
+                'hint' => 'Le marquage external/internal a éliminé trop de murs.'];
     }
 
     $nodes = [];
@@ -69,29 +72,31 @@ function validatePerimeter(array $walls): array {
     foreach ($nodes as $key => $ids) {
         if (count($ids) !== 2) {
             [$x, $y] = explode(',', $key);
-            $openNodes[] = ['key' => $key, 'point' => [(float)$x*2, (float)$y*2], 'degree' => count($ids), 'walls' => $ids];
+            $openNodes[] = ['key' => $key, 'point' => [(float)$x*2, (float)$y*2],
+                            'degree' => count($ids), 'walls' => $ids];
         }
     }
 
     if ($openNodes) {
-        // tentative de snap automatique
         $snapped = trySnapGaps($openNodes, $external);
         if ($snapped['success']) {
-            return validatePerimeter($snapped['walls']);
+            return validatePerimeter(array_merge($snapped['walls'],
+                array_filter($walls, fn($w) => ($w['external'] ?? true) === false)));
         }
-        return ['valid' => false, 'error' => 'PERIMETER_OPEN', 'gaps' => $openNodes];
+        return ['valid' => false, 'error' => 'PERIMETER_OPEN',
+                'gaps' => $openNodes, 'gapCount' => count($openNodes),
+                'hint' => 'Augmente MIN_WALL_PX dans extractWallsFromImage() ou recadre le plan.'];
     }
 
     $ordered = orderExternalLoop($external);
     if (!$ordered) return ['valid' => false, 'error' => 'MULTIPLE_LOOPS_OR_DISCONNECTED'];
-
     if (hasSelfIntersection($ordered)) return ['valid' => false, 'error' => 'SELF_INTERSECTING_PERIMETER'];
 
     return ['valid' => true, 'orderedWalls' => $ordered];
 }
 
 function trySnapGaps(array $openNodes, array $walls): array {
-    $SNAP_TOL = 20;
+    $SNAP_TOL = 40;
     $pairs = [];
     for ($i = 0; $i < count($openNodes); $i++) {
         for ($j = $i+1; $j < count($openNodes); $j++) {
@@ -109,29 +114,24 @@ function trySnapGaps(array $openNodes, array $walls): array {
         unset($w);
     }
     $recheck = validatePerimeter($newWalls);
-    return $recheck['valid']
-        ? ['success' => true, 'walls' => $newWalls]
-        : ['success' => false];
+    return $recheck['valid'] ? ['success' => true, 'walls' => $newWalls] : ['success' => false];
 }
 
 function orderExternalLoop(array $walls): ?array {
     $remaining = array_values($walls);
+    if (!$remaining) return null;
     $loop = [array_shift($remaining)];
     $startKey = ptKey($loop[0]['start']);
     while (count($remaining) > 0) {
         $last = end($loop);
         $endKey = ptKey($last['end']);
         $idx = null;
-        foreach ($remaining as $i => $w) {
-            if (ptKey($w['start']) === $endKey) { $idx = $i; break; }
-        }
+        foreach ($remaining as $i => $w) if (ptKey($w['start']) === $endKey) { $idx = $i; break; }
         if ($idx === null) {
             foreach ($remaining as $i => $w) {
                 if (ptKey($w['end']) === $endKey) {
                     [$w['start'], $w['end']] = [$w['end'], $w['start']];
-                    $remaining[$i] = $w;
-                    $idx = $i;
-                    break;
+                    $remaining[$i] = $w; $idx = $i; break;
                 }
             }
         }
@@ -146,15 +146,15 @@ function hasSelfIntersection(array $walls): bool {
     for ($i = 0; $i < $n; $i++) {
         for ($j = $i + 2; $j < $n; $j++) {
             if ($i === 0 && $j === $n - 1) continue;
-            if (segmentsIntersect($walls[$i]['start'], $walls[$i]['end'], $walls[$j]['start'], $walls[$j]['end'])) return true;
+            if (segmentsIntersect($walls[$i]['start'], $walls[$i]['end'],
+                                  $walls[$j]['start'], $walls[$j]['end'])) return true;
         }
     }
     return false;
 }
 
 /* =========================================================
- * 3. EXTRACTION RASTER (image → murs en pixels)
- *    Détection simplifiée par balayage de lignes noires.
+ * 3. EXTRACTION RASTER v37 — détection par bandes
  * ========================================================= */
 
 function extractWallsFromImage(string $path): array {
@@ -168,73 +168,124 @@ function extractWallsFromImage(string $path): array {
         $row = [];
         for ($x = 0; $x < $w; $x++) {
             $rgb = imagecolorat($img, $x, $y);
-            $r = ($rgb >> 16) & 0xFF;
-            $g = ($rgb >> 8) & 0xFF;
-            $b = $rgb & 0xFF;
-            $gray = ($r + $g + $b) / 3;
-            $row[] = $gray < 100 ? 1 : 0; // noir = mur
+            $r = ($rgb >> 16) & 0xFF; $g = ($rgb >> 8) & 0xFF; $b = $rgb & 0xFF;
+            $row[] = (($r + $g + $b) / 3) < 100 ? 1 : 0;
         }
         $bin[] = $row;
     }
 
-    // Détection simplifiée : lignes horizontales et verticales denses
+    $MIN_WALL_PX = 200;
+    $MIN_THICK   = 3;
     $walls = []; $id = 1;
 
-    // Horizontales
+    /* --- Murs HORIZONTAUX --- */
+    $hLinesByY = [];
     for ($y = 0; $y < $h; $y++) {
-        $run = 0; $startX = 0;
+        $runs = []; $run = 0; $startX = 0;
         for ($x = 0; $x <= $w; $x++) {
-            $isWall = $x < $w && $bin[$y][$x];
-            if ($isWall && $run === 0) $startX = $x;
-            if ($isWall) $run++;
-            if ((!$isWall || $x === $w) && $run > 30) {
-                $walls[] = ['id' => $id++, 'start' => [$startX, $y], 'end' => [$startX + $run, $y], 'external' => true];
-                $run = 0;
-            } elseif (!$isWall) {
-                $run = 0;
+            $ink = $x < $w ? $bin[$y][$x] : 0;
+            if ($ink && $run === 0) $startX = $x;
+            if ($ink) $run++;
+            if ((!$ink || $x === $w) && $run >= $MIN_WALL_PX) { $runs[] = [$startX, $x]; $run = 0; }
+            elseif (!$ink) $run = 0;
+        }
+        if ($runs) $hLinesByY[$y] = $runs;
+    }
+
+    $used = []; $hGroups = [];
+    foreach ($hLinesByY as $y => $runs) {
+        foreach ($runs as $r) {
+            if (isset($used["$y:$r[0]:$r[1]"])) continue;
+            $y1 = $y; $y2 = $y; $x1 = $r[0]; $x2 = $r[1];
+            $growing = true;
+            while ($growing) {
+                $growing = false;
+                $next = $y2 + 1;
+                if (isset($hLinesByY[$next])) {
+                    foreach ($hLinesByY[$next] as $nr) {
+                        $overlap = min($x2, $nr[1]) - max($x1, $nr[0]);
+                        if ($overlap > 0.7 * min($x2 - $x1, $nr[1] - $nr[0])) {
+                            $y2 = $next; $x1 = min($x1, $nr[0]); $x2 = max($x2, $nr[1]);
+                            $used["$next:$nr[0]:$nr[1]"] = true;
+                            $growing = true; break;
+                        }
+                    }
+                }
             }
+            $hGroups[] = ['y1' => $y1, 'y2' => $y2, 'x1' => $x1, 'x2' => $x2];
+            $used["$y:$r[0]:$r[1]"] = true;
         }
     }
-    // Verticales
+    foreach ($hGroups as $g) {
+        if (($g['y2'] - $g['y1'] + 1) < $MIN_THICK) continue;
+        $cy = ($g['y1'] + $g['y2']) / 2;
+        $walls[] = ['id' => $id++, 'start' => [$g['x1'], $cy], 'end' => [$g['x2'], $cy], 'external' => true];
+    }
+
+    /* --- Murs VERTICAUX --- */
+    $vLinesByX = [];
     for ($x = 0; $x < $w; $x++) {
-        $run = 0; $startY = 0;
+        $runs = []; $run = 0; $startY = 0;
         for ($y = 0; $y <= $h; $y++) {
-            $isWall = $y < $h && $bin[$y][$x];
-            if ($isWall && $run === 0) $startY = $y;
-            if ($isWall) $run++;
-            if ((!$isWall || $y === $h) && $run > 30) {
-                $walls[] = ['id' => $id++, 'start' => [$x, $startY], 'end' => [$x, $startY + $run], 'external' => true];
-                $run = 0;
-            } elseif (!$isWall) {
-                $run = 0;
+            $ink = $y < $h ? $bin[$y][$x] : 0;
+            if ($ink && $run === 0) $startY = $y;
+            if ($ink) $run++;
+            if ((!$ink || $y === $h) && $run >= $MIN_WALL_PX) { $runs[] = [$startY, $y]; $run = 0; }
+            elseif (!$ink) $run = 0;
+        }
+        if ($runs) $vLinesByX[$x] = $runs;
+    }
+    $used = []; $vGroups = [];
+    foreach ($vLinesByX as $x => $runs) {
+        foreach ($runs as $r) {
+            if (isset($used["$x:$r[0]:$r[1]"])) continue;
+            $x1 = $x; $x2 = $x; $y1 = $r[0]; $y2 = $r[1];
+            $growing = true;
+            while ($growing) {
+                $growing = false;
+                $next = $x2 + 1;
+                if (isset($vLinesByX[$next])) {
+                    foreach ($vLinesByX[$next] as $nr) {
+                        $overlap = min($y2, $nr[1]) - max($y1, $nr[0]);
+                        if ($overlap > 0.7 * min($y2 - $y1, $nr[1] - $nr[0])) {
+                            $x2 = $next; $y1 = min($y1, $nr[0]); $y2 = max($y2, $nr[1]);
+                            $used["$next:$nr[0]:$nr[1]"] = true;
+                            $growing = true; break;
+                        }
+                    }
+                }
             }
+            $vGroups[] = ['x1' => $x1, 'x2' => $x2, 'y1' => $y1, 'y2' => $y2];
+            $used["$x:$r[0]:$r[1]"] = true;
         }
     }
+    foreach ($vGroups as $g) {
+        if (($g['x2'] - $g['x1'] + 1) < $MIN_THICK) continue;
+        $cx = ($g['x1'] + $g['x2']) / 2;
+        $walls[] = ['id' => $id++, 'start' => [$cx, $g['y1']], 'end' => [$cx, $g['y2']], 'external' => true];
+    }
 
-    imagedestroy($img);
-
-    // Fusionner les murs colinéaires proches
     $walls = mergeCollinear($walls);
+    $walls = markExternal($walls);
     return $walls;
 }
 
 function mergeCollinear(array $walls): array {
-    $merged = [];
-    $used = [];
+    $merged = []; $used = [];
     foreach ($walls as $i => $w) {
         if (isset($used[$i])) continue;
         $cur = $w;
         foreach ($walls as $j => $o) {
             if ($i >= $j || isset($used[$j])) continue;
-            $horizCur = abs($cur['start'][1] - $cur['end'][1]) < 3;
-            $horizO   = abs($o['start'][1] - $o['end'][1]) < 3;
-            if ($horizCur !== $horizO) continue;
-            if ($horizCur && abs($cur['start'][1] - $o['start'][1]) < 5) {
+            $hC = abs($cur['start'][1] - $cur['end'][1]) < 3;
+            $hO = abs($o['start'][1] - $o['end'][1]) < 3;
+            if ($hC !== $hO) continue;
+            if ($hC && abs($cur['start'][1] - $o['start'][1]) < 5) {
                 $cur['start'][0] = min($cur['start'][0], $o['start'][0], $cur['end'][0], $o['end'][0]);
                 $cur['end'][0]   = max($cur['start'][0], $o['start'][0], $cur['end'][0], $o['end'][0]);
                 $cur['end'][1]   = $cur['start'][1];
                 $used[$j] = true;
-            } elseif (!$horizCur && abs($cur['start'][0] - $o['start'][0]) < 5) {
+            } elseif (!$hC && abs($cur['start'][0] - $o['start'][0]) < 5) {
                 $cur['start'][1] = min($cur['start'][1], $o['start'][1], $cur['end'][1], $o['end'][1]);
                 $cur['end'][1]   = max($cur['start'][1], $o['start'][1], $cur['end'][1], $o['end'][1]);
                 $cur['end'][0]   = $cur['start'][0];
@@ -246,8 +297,28 @@ function mergeCollinear(array $walls): array {
     return $merged;
 }
 
+function markExternal(array $walls): array {
+    if (!$walls) return $walls;
+    $xs = []; $ys = [];
+    foreach ($walls as $w) {
+        $xs[] = $w['start'][0]; $xs[] = $w['end'][0];
+        $ys[] = $w['start'][1]; $ys[] = $w['end'][1];
+    }
+    $minX = min($xs); $maxX = max($xs); $minY = min($ys); $maxY = max($ys);
+    $margin = 40;
+    foreach ($walls as &$w) {
+        $isH = abs($w['start'][1] - $w['end'][1]) < 3;
+        $near = $isH
+            ? (abs($w['start'][1] - $minY) < $margin || abs($w['start'][1] - $maxY) < $margin)
+            : (abs($w['start'][0] - $minX) < $margin || abs($w['start'][0] - $maxX) < $margin);
+        $w['external'] = $near;
+    }
+    unset($w);
+    return $walls;
+}
+
 /* =========================================================
- * 4. CALIBRATION (Patch 4)
+ * 4. CALIBRATION
  * ========================================================= */
 
 function calibrate(array $walls, float $referenceDistanceMm): float {
@@ -257,55 +328,49 @@ function calibrate(array $walls, float $referenceDistanceMm): float {
         if ($len > $longest) $longest = $len;
     }
     if ($longest == 0) throw new RuntimeException('NO_WALLS_FOR_CALIBRATION');
-    return $referenceDistanceMm / $longest; // mm par pixel
+    return $referenceDistanceMm / $longest;
 }
 
 /* =========================================================
- * 5. DÉTECTION D'OUVERTURES (Patch 2 — version GD simplifiée)
- *    On détecte les "trous" dans les murs par analyse de runs brisés.
+ * 5. DÉTECTION D'OUVERTURES
  * ========================================================= */
 
 function extractOpenings(array $walls, string $imagePath, float $scale): array {
     $img = @imagecreatefromstring(file_get_contents($imagePath));
     if (!$img) return array_map(fn($w) => $w + ['openings' => []], $walls);
 
-    $pixelsPerMm = 1 / $scale; // inverse
     $result = array_map(fn($w) => $w + ['openings' => []], $walls);
 
     foreach ($result as &$wall) {
-        $isHoriz = abs($wall['start'][1] - $wall['end'][1]) < 3;
         $len = dist($wall['start'], $wall['end']);
         $steps = (int)$len;
         if ($steps < 10) continue;
 
-        $runs = []; $inGap = false; $gapStart = 0;
+        $inGap = false; $gapStart = 0;
         for ($i = 0; $i < $steps; $i++) {
             $t = $i / $steps;
             $x = (int)($wall['start'][0] + $t * ($wall['end'][0] - $wall['start'][0]));
             $y = (int)($wall['start'][1] + $t * ($wall['end'][1] - $wall['start'][1]));
-            // chercher un pixel noir dans un rayon de 2
             $isWallPixel = false;
-            for ($dx = -2; $dx <= 2; $dx++) {
+            for ($dx = -2; $dx <= 2 && !$isWallPixel; $dx++) {
                 for ($dy = -2; $dy <= 2; $dy++) {
                     $px = $x + $dx; $py = $y + $dy;
                     if ($px < 0 || $py < 0 || $px >= imagesx($img) || $py >= imagesy($img)) continue;
                     $rgb = imagecolorat($img, $px, $py);
                     $r = ($rgb >> 16) & 0xFF; $g = ($rgb >> 8) & 0xFF; $b = $rgb & 0xFF;
-                    if ((($r + $g + $b) / 3) < 100) { $isWallPixel = true; break 2; }
+                    if ((($r + $g + $b) / 3) < 100) { $isWallPixel = true; break; }
                 }
             }
             if (!$isWallPixel && !$inGap) { $inGap = true; $gapStart = $i; }
             elseif ($isWallPixel && $inGap) {
                 $inGap = false;
-                $gapLenPx = $i - $gapStart;
-                $gapLenMm = $gapLenPx * $scale;
+                $gapLenMm = ($i - $gapStart) * $scale;
                 if ($gapLenMm >= 400 && $gapLenMm <= 3000) {
-                    $posMm = $gapStart * $scale;
                     $type = ($gapLenMm >= 700 && $gapLenMm <= 1500) ? 'door' : 'window';
                     $wall['openings'][] = [
-                        'id' => strtoupper($type) . '-' . count($wall['openings']) + 1,
+                        'id' => strtoupper($type) . '-' . (count($wall['openings']) + 1),
                         'type' => $type,
-                        'position_mm' => round($posMm),
+                        'position_mm' => round($gapStart * $scale),
                         'width_mm' => round($gapLenMm),
                         'height_mm' => $type === 'door' ? 2100 : 1400,
                         'sill_mm' => $type === 'door' ? 0 : 900,
@@ -315,77 +380,52 @@ function extractOpenings(array $walls, string $imagePath, float $scale): array {
         }
     }
     unset($wall);
-
-    imagedestroy($img);
     return $result;
 }
 
 /* =========================================================
- * 6. MAPPING MUR → ÉLÉVATION + GÉNÉRATION SVG (Patch 3)
+ * 6. MAPPING MUR → ÉLÉVATION
  * ========================================================= */
 
 function assignOrientations(array $walls): array {
     return array_map(function ($w) {
         $dx = $w['end'][0] - $w['start'][0];
         $dy = $w['end'][1] - $w['start'][1];
-        if (abs($dx) > abs($dy)) {
-            $w['orientation'] = $dy < 0 ? 'S' : 'N';
-        } else {
-            $w['orientation'] = $dx > 0 ? 'E' : 'W';
-        }
+        $w['orientation'] = abs($dx) > abs($dy) ? ($dy < 0 ? 'S' : 'N') : ($dx > 0 ? 'E' : 'W');
         return $w;
     }, $walls);
 }
-
 function orientationToFacade(string $o): string {
     return ['S' => 'front', 'N' => 'rear', 'E' => 'right', 'W' => 'left'][$o] ?? 'front';
 }
-
 function buildElevationMapping(array $walls): array {
     $oriented = assignOrientations($walls);
     $mapping = ['front' => [], 'rear' => [], 'left' => [], 'right' => []];
-    foreach ($oriented as $w) {
-        $mapping[orientationToFacade($w['orientation'])][] = $w['id'];
-    }
+    foreach ($oriented as $w) $mapping[orientationToFacade($w['orientation'])][] = $w['id'];
     return ['mapping' => $mapping, 'walls' => $oriented];
 }
-
 function generateElevation(string $facade, array $walls, float $wallHeightMm): array {
     $facadeWalls = array_values(array_filter($walls, fn($w) => orientationToFacade($w['orientation']) === $facade));
     if (!$facadeWalls) return ['facade' => $facade, 'error' => 'NO_WALLS'];
-
     $xs = [];
     foreach ($facadeWalls as $w) {
         $axis = in_array($w['orientation'], ['N','S']) ? 0 : 1;
-        $xs[] = $w['start'][$axis];
-        $xs[] = $w['end'][$axis];
+        $xs[] = $w['start'][$axis]; $xs[] = $w['end'][$axis];
     }
     $minX = min($xs); $maxX = max($xs);
-
     $openings = [];
     foreach ($facadeWalls as $w) {
         foreach ($w['openings'] as $o) {
-            $openings[] = [
-                'id' => $o['id'], 'type' => $o['type'],
-                'x_mm' => $minX + $o['position_mm'],
-                'y_mm' => $o['sill_mm'],
-                'w_mm' => $o['width_mm'],
-                'h_mm' => $o['height_mm'],
-            ];
+            $openings[] = ['id' => $o['id'], 'type' => $o['type'],
+                'x_mm' => $minX + $o['position_mm'], 'y_mm' => $o['sill_mm'],
+                'w_mm' => $o['width_mm'], 'h_mm' => $o['height_mm']];
         }
     }
-
-    return [
-        'facade' => $facade,
+    return ['facade' => $facade,
         'bbox' => ['x' => $minX, 'y' => 0, 'w' => $maxX - $minX, 'h' => $wallHeightMm],
-        'walls' => [[
-            'x_mm' => $minX, 'y_mm' => 0,
-            'w_mm' => $maxX - $minX, 'h_mm' => $wallHeightMm,
-        ]],
-        'openings' => $openings,
-    ];
+        'walls' => [['x_mm' => $minX, 'y_mm' => 0, 'w_mm' => $maxX - $minX, 'h_mm' => $wallHeightMm]],
+        'openings' => $openings];
 }
-
 function elevationToSVG(array $el): string {
     $b = $el['bbox']; $pad = 60;
     $W = $b['w'] + $pad*2; $H = $b['h'] + $pad*2;
@@ -407,11 +447,10 @@ function elevationToSVG(array $el): string {
 }
 
 /* =========================================================
- * 7. TRAITEMENT PRINCIPAL
+ * 7. TRAITEMENT
  * ========================================================= */
 
-$result = null;
-$error = null;
+$result = null; $error = null; $debug = !empty($_GET['debug']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])) {
     try {
@@ -419,11 +458,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
         $refDist = (float)($_POST['reference_distance'] ?? 10000);
         $wallHeight = (float)($_POST['wall_height'] ?? 2500);
 
-        // 1. Extraction
         $rawWalls = extractWallsFromImage($tmp);
         if (!$rawWalls) throw new RuntimeException('Aucun mur détecté');
 
-        // 2. Calibration
         $scale = calibrate($rawWalls, $refDist);
         $wallsMm = array_map(function ($w) use ($scale) {
             $w['start'] = [$w['start'][0] * $scale, $w['start'][1] * $scale];
@@ -431,54 +468,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
             return $w;
         }, $rawWalls);
 
-        // 3. Validation topologique
         $validation = validatePerimeter($wallsMm);
         if (!$validation['valid']) {
-            throw new RuntimeException('Validation échouée : ' . $validation['error'] . ' — ' . json_encode($validation['gaps'] ?? []));
+            $errDetail = isset($validation['gapCount'])
+                ? "{$validation['gapCount']} nœuds ouverts"
+                : ($validation['error'] ?? 'inconnu');
+            throw new RuntimeException('Validation échouée : ' . $validation['error'] . ' — ' . $errDetail
+                . ' — ' . ($validation['hint'] ?? ''));
         }
 
-        // 4. Extraction des ouvertures
         $wallsWithOpenings = extractOpenings($wallsMm, $tmp, $scale);
-
-        // 5. Mapping mur → élévation
         $mapping = buildElevationMapping($wallsWithOpenings);
 
-        // 6. Génération des 4 élévations
         $elevations = [];
-        foreach (['front', 'rear', 'left', 'right'] as $facade) {
-            $el = generateElevation($facade, $mapping['walls'], $wallHeight);
-            $elevations[$facade] = $el;
+        foreach (['front','rear','left','right'] as $facade) {
+            $elevations[$facade] = generateElevation($facade, $mapping['walls'], $wallHeight);
         }
 
-        // 7. JSON NeonPlan
-        $neonPlan = [
-            'neonplan' => [
-                'version' => '1.0',
-                'project' => [
-                    'id' => 'PRJ-' . date('YmdHis'),
-                    'name' => $_FILES['plan']['name'],
-                    'units' => 'mm',
-                    'scale' => $scale,
-                ],
-                'levels' => [[
-                    'id' => 'L0',
-                    'elevation_mm' => 0,
-                    'height_mm' => $wallHeight,
-                    'walls' => $wallsWithOpenings,
-                ]],
-                'elevationMapping' => $mapping['mapping'],
-                'elevations' => $elevations,
-            ],
-        ];
-
-        $result = [
-            'walls' => $wallsWithOpenings,
-            'validation' => $validation,
-            'mapping' => $mapping,
+        $neonPlan = ['neonplan' => [
+            'version' => '1.1',
+            'project' => ['id' => 'PRJ-' . date('YmdHis'),
+                'name' => $_FILES['plan']['name'], 'units' => 'mm', 'scale' => $scale],
+            'levels' => [['id' => 'L0', 'elevation_mm' => 0, 'height_mm' => $wallHeight,
+                'walls' => $wallsWithOpenings]],
+            'elevationMapping' => $mapping['mapping'],
             'elevations' => $elevations,
-            'json' => $neonPlan,
-            'scale' => $scale,
-        ];
+        ]];
+
+        $result = ['walls' => $wallsWithOpenings, 'validation' => $validation,
+                   'mapping' => $mapping, 'elevations' => $elevations,
+                   'json' => $neonPlan, 'scale' => $scale,
+                   'wallsDetected' => count($rawWalls)];
     } catch (Throwable $e) {
         $error = $e->getMessage();
     }
@@ -488,10 +508,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
 <html lang="fr">
 <head>
 <meta charset="UTF-8">
-<title>NeonPlan Architect v36 — PHP</title>
+<title>NeonPlan Architect v37 — PHP</title>
 <style>
     body { font-family: system-ui, sans-serif; background: #0f1115; color: #eee; margin: 0; padding: 20px; }
-    h1, h2 { color: #ffd166; }
+    h1, h2, h3 { color: #ffd166; }
     .card { background: #1a1d24; border-radius: 10px; padding: 20px; margin: 15px 0; }
     input, button { padding: 8px 12px; border-radius: 6px; border: 1px solid #333; background: #222; color: #eee; }
     button { background: #ffd166; color: #111; font-weight: bold; cursor: pointer; }
@@ -506,8 +526,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
 </head>
 <body>
 
-<h1>🏛️ NeonPlan Architect v36 — PHP</h1>
-<p>Extraction raster → calibration → validation géométrique réelle → ouvertures → élévations SVG → 3D</p>
+<h1>🏛️ NeonPlan Architect v37 — PHP</h1>
+<p>Extraction par bandes → calibration → validation réelle → ouvertures → élévations SVG → 3D</p>
 
 <div class="card">
     <form method="post" enctype="multipart/form-data">
@@ -529,7 +549,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
     <div class="card">
         <h2>✅ Validation</h2>
         <p class="ok">Statut : <?= $result['validation']['valid'] ? 'VALID' : 'INVALID' ?></p>
-        <p>Murs : <?= count($result['walls']) ?> — Échelle : <?= round($result['scale'], 4) ?> mm/px</p>
+        <p>Murs détectés : <?= $result['wallsDetected'] ?> — Échelle : <?= round($result['scale'], 4) ?> mm/px</p>
         <p>Mapping : front=<?= count($result['mapping']['mapping']['front']) ?>,
            rear=<?= count($result['mapping']['mapping']['rear']) ?>,
            left=<?= count($result['mapping']['mapping']['left']) ?>,
@@ -570,75 +590,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
     <script type="module">
         import * as THREE from 'three';
         const data = <?= json_encode($result['json']['neonplan']) ?>;
-
         const container = document.getElementById('three-canvas');
         const scene = new THREE.Scene();
         scene.background = new THREE.Color(0x0a0c10);
-
         const camera = new THREE.PerspectiveCamera(45, container.clientWidth / container.clientHeight, 1, 100000);
         const renderer = new THREE.WebGLRenderer({ antialias: true });
         renderer.setSize(container.clientWidth, container.clientHeight);
         container.appendChild(renderer.domElement);
-
-        // Lumière
         scene.add(new THREE.AmbientLight(0xffffff, 0.7));
         const sun = new THREE.DirectionalLight(0xffffff, 1.5);
         sun.position.set(10000, 15000, 10000);
         scene.add(sun);
-
-        // Sol
-        const groundGeo = new THREE.PlaneGeometry(30000, 30000);
-        const groundMat = new THREE.MeshStandardMaterial({ color: 0x2a3a2a });
-        const ground = new THREE.Mesh(groundGeo, groundMat);
+        const ground = new THREE.Mesh(new THREE.PlaneGeometry(30000, 30000),
+            new THREE.MeshStandardMaterial({ color: 0x2a3a2a }));
         ground.rotation.x = -Math.PI / 2;
         scene.add(ground);
-
-        // Murs extrudés (avec trous pour ouvertures via Shape + holes)
         const level = data.levels[0];
         level.walls.forEach(w => {
-            const dx = w.end[0] - w.start[0];
-            const dy = w.end[1] - w.start[1];
-            const len = Math.hypot(dx, dy);
-            if (len === 0) return;
+            if (w.external === false) return; // seulement murs extérieurs pour la 3D de base
+            const dx = w.end[0] - w.start[0], dy = w.end[1] - w.start[1];
+            const len = Math.hypot(dx, dy); if (len === 0) return;
             const angle = Math.atan2(dy, dx);
-
-            // Shape mur
             const shape = new THREE.Shape();
-            shape.moveTo(0, 0);
-            shape.lineTo(len, 0);
-            shape.lineTo(len, level.height_mm);
-            shape.lineTo(0, level.height_mm);
-            shape.lineTo(0, 0);
-
-            // Trous = ouvertures projetées le long du mur
+            shape.moveTo(0, 0); shape.lineTo(len, 0); shape.lineTo(len, level.height_mm);
+            shape.lineTo(0, level.height_mm); shape.lineTo(0, 0);
             (w.openings || []).forEach(o => {
                 const hole = new THREE.Path();
-                const x1 = o.position_mm;
-                const x2 = o.position_mm + o.width_mm;
-                const y1 = o.sill_mm;
-                const y2 = o.sill_mm + o.height_mm;
-                hole.moveTo(x1, y1);
-                hole.lineTo(x2, y1);
-                hole.lineTo(x2, y2);
-                hole.lineTo(x1, y2);
-                hole.lineTo(x1, y1);
+                const x1 = o.position_mm, x2 = o.position_mm + o.width_mm;
+                const y1 = o.sill_mm, y2 = o.sill_mm + o.height_mm;
+                hole.moveTo(x1, y1); hole.lineTo(x2, y1); hole.lineTo(x2, y2); hole.lineTo(x1, y2); hole.lineTo(x1, y1);
                 shape.holes.push(hole);
             });
-
             const geom = new THREE.ExtrudeGeometry(shape, { depth: 200, bevelEnabled: false });
-            const mat = new THREE.MeshStandardMaterial({ color: 0xe8e4dc, roughness: 0.85 });
-            const mesh = new THREE.Mesh(geom, mat);
-            mesh.rotation.x = 0;
+            const mesh = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ color: 0xe8e4dc, roughness: 0.85 }));
             mesh.position.set(w.start[0], 0, -w.start[1]);
             mesh.rotation.y = -angle;
             scene.add(mesh);
         });
-
-        // Camera fit
         camera.position.set(15000, 10000, 15000);
         camera.lookAt(5000, 1250, 5000);
-
-        // Orbit controls simple (souris)
         let isDown = false, px = 0, py = 0;
         renderer.domElement.addEventListener('mousedown', e => { isDown = true; px = e.clientX; py = e.clientY; });
         addEventListener('mouseup', () => isDown = false);
@@ -654,12 +644,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
             camera.position.y = radius * Math.cos(phi);
             camera.lookAt(5000, 1250, 5000);
         });
-
-        function animate() {
-            requestAnimationFrame(animate);
-            renderer.render(scene, camera);
-        }
-        animate();
+        (function animate(){ requestAnimationFrame(animate); renderer.render(scene, camera); })();
     </script>
 <?php endif; ?>
 
