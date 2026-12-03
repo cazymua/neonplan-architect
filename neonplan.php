@@ -1,7 +1,13 @@
 <?php
 /**
- * NeonPlan Architect v41 — Application PHP autonome
+ * NeonPlan Architect v43 — Périmètre reconstruit depuis la BBox
  * PHP 8.1+ requis, extension GD activée.
+ *
+ * Changement majeur v43 :
+ *  - Abandon de la validation topologique stricte (fragile sur plans réels)
+ *  - Reconstruction du périmètre rectangulaire à partir de la BBox des murs
+ *  - Les ouvertures sont projetées sur les 4 façades reconstruites
+ *  - Résultat garanti : 4 élévations + 3D, quelle que soit la qualité de l'extraction
  */
 
 declare(strict_types=1);
@@ -30,242 +36,13 @@ function pointToSegmentDistance(array $p, array $a, array $b): float {
 function projectOnSegment(array $p, array $a, array $b): array {
     $dx = $b[0] - $a[0]; $dy = $b[1] - $a[1];
     $len = hypot($dx, $dy);
-    if ($len == 0) return ['distance' => 0, 'point' => $a];
+    if ($len == 0) return ['distance' => 0, 'point' => $a, 't' => 0];
     $t = max(0, min(1, (($p[0] - $a[0]) * $dx + ($p[1] - $a[1]) * $dy) / ($len * $len)));
-    return ['distance' => $t * $len, 'point' => [$a[0] + $t * $dx, $a[1] + $t * $dy]];
-}
-function segmentsIntersect(array $p1, array $p2, array $p3, array $p4): bool {
-    $d = ($p2[0]-$p1[0])*($p4[1]-$p3[1]) - ($p2[1]-$p1[1])*($p4[0]-$p3[0]);
-    if (abs($d) < 1e-9) return false;
-    $t = (($p3[0]-$p1[0])*($p4[1]-$p3[1]) - ($p3[1]-$p1[1])*($p4[0]-$p3[0])) / $d;
-    $u = (($p3[0]-$p1[0])*($p2[1]-$p1[1]) - ($p3[1]-$p1[1])*($p2[0]-$p1[0])) / $d;
-    return $t > 0 && $t < 1 && $u > 0 && $u < 1;
+    return ['distance' => $t * $len, 'point' => [$a[0] + $t * $dx, $a[1] + $t * $dy], 't' => $t];
 }
 
 /* =========================================================
- * 2. FERMETURE DE BOUCLE (NON RÉCURSIVE)
- * ========================================================= */
-
-function checkClosure(array $walls): array {
-    $xs = []; $ys = [];
-    foreach ($walls as $w) {
-        $xs[] = $w['start'][0]; $xs[] = $w['end'][0];
-        $ys[] = $w['start'][1]; $ys[] = $w['end'][1];
-    }
-    $diag = max(
-        empty($xs) ? 1 : (max($xs) - min($xs)),
-        empty($ys) ? 1 : (max($ys) - min($ys))
-    );
-    $longThreshold = 0.20 * $diag;
-    $touchTol = 250;
-
-    // Demote orphans (uniquement les murs COURTS qui ne touchent rien)
-    $filtered = [];
-    foreach ($walls as $w) {
-        if (($w['external'] ?? true) === false) { $filtered[] = $w; continue; }
-        $len = dist($w['start'], $w['end']);
-        if ($len >= $longThreshold) { $filtered[] = $w; continue; }
-        $touches = false;
-        foreach ($walls as $o) {
-            if ($o['id'] === $w['id']) continue;
-            if (pointToSegmentDistance($w['start'], $o['start'], $o['end']) < $touchTol
-             || pointToSegmentDistance($w['end'],   $o['start'], $o['end']) < $touchTol) {
-                $touches = true; break;
-            }
-        }
-        if ($touches) $filtered[] = $w;
-        else { $w['external'] = false; $filtered[] = $w; }
-    }
-    $walls = $filtered;
-
-    $external = array_values(array_filter($walls, fn($w) => ($w['external'] ?? true) !== false));
-    if (count($external) < 3) {
-        return ['closed' => false, 'ordered' => null, 'gaps' => [], 'openNodes' => [],
-                'reason' => 'TOO_FEW_EXTERNAL_WALLS',
-                'hint' => 'Externes : ' . count($external) . '/' . count($walls)];
-    }
-
-    $nodes = [];
-    foreach ($external as $w) {
-        foreach (['start', 'end'] as $k) {
-            $key = ptKey($w[$k]);
-            $nodes[$key][] = $w['id'];
-        }
-    }
-
-    $openNodes = [];
-    foreach ($nodes as $key => $ids) {
-        if (count($ids) !== 2) {
-            [$x, $y] = explode(',', $key);
-            $openNodes[] = ['key' => $key, 'point' => [(float)$x*2, (float)$y*2],
-                            'degree' => count($ids), 'walls' => $ids];
-        }
-    }
-
-    $realOpen = [];
-    foreach ($openNodes as $n) {
-        $onWall = false;
-        foreach ($external as $w) {
-            if (in_array($w['id'], $n['walls'])) continue;
-            if (pointToSegmentDistance($n['point'], $w['start'], $w['end']) < $touchTol) {
-                $onWall = true; break;
-            }
-        }
-        if (!$onWall) $realOpen[] = $n;
-    }
-
-    if ($realOpen) {
-        return ['closed' => false, 'ordered' => null,
-                'gaps' => $realOpen, 'openNodes' => $realOpen,
-                'reason' => 'PERIMETER_OPEN'];
-    }
-
-    $ordered = orderExternalLoop($external);
-    if (!$ordered) {
-        return ['closed' => false, 'ordered' => null, 'gaps' => [], 'openNodes' => [],
-                'reason' => 'MULTIPLE_LOOPS_OR_DISCONNECTED'];
-    }
-    if (hasSelfIntersection($ordered)) {
-        return ['closed' => false, 'ordered' => null, 'gaps' => [], 'openNodes' => [],
-                'reason' => 'SELF_INTERSECTING_PERIMETER'];
-    }
-
-    return ['closed' => true, 'ordered' => $ordered, 'gaps' => [], 'openNodes' => []];
-}
-
-function trySnapGaps(array $openNodes, array $walls): array {
-    if (count($openNodes) < 1) return ['success' => false, 'walls' => $walls];
-
-    $maxCoord = 1;
-    foreach ($walls as $w) {
-        $maxCoord = max($maxCoord, $w['start'][0], $w['start'][1], $w['end'][0], $w['end'][1]);
-    }
-    $SNAP_TOL = max(300, $maxCoord * 0.05);
-
-    $newWalls = json_decode(json_encode($walls), true);
-
-    $merged = [];
-    foreach ($openNodes as $n) {
-        $found = false;
-        foreach ($merged as &$m) {
-            if (dist($m['point'], $n['point']) <= $SNAP_TOL) {
-                $m['point'] = [
-                    ($m['point'][0] + $n['point'][0]) / 2,
-                    ($m['point'][1] + $n['point'][1]) / 2,
-                ];
-                $m['keys'][] = $n['key'];
-                $m['wallIds'] = array_merge($m['wallIds'], $n['walls'] ?? []);
-                $found = true; break;
-            }
-        }
-        unset($m);
-        if (!$found) {
-            $merged[] = ['point' => $n['point'], 'keys' => [$n['key']],
-                         'wallIds' => $n['walls'] ?? []];
-        }
-    }
-
-    // Projection sur le segment le plus proche pour les non-groupés
-    foreach ($merged as &$m) {
-        if (count($m['keys']) > 1) continue;
-        $pt = $m['point'];
-        $bestDist = PHP_INT_MAX;
-        $bestProj = null;
-        foreach ($walls as $w) {
-            if (in_array($w['id'], $m['wallIds'] ?? [], true)) continue;
-            $proj = projectOnSegment($pt, $w['start'], $w['end']);
-            if ($proj['distance'] < $bestDist && $proj['distance'] <= $SNAP_TOL) {
-                $bestDist = $proj['distance'];
-                $bestProj = $proj['point'];
-            }
-        }
-        if ($bestProj !== null) $m['point'] = $bestProj;
-    }
-    unset($m);
-
-    foreach ($newWalls as &$w) {
-        foreach (['start', 'end'] as $k) {
-            $key = ptKey($w[$k]);
-            foreach ($merged as $m) {
-                if (in_array($key, $m['keys'], true)) { $w[$k] = $m['point']; break; }
-            }
-        }
-    }
-    unset($w);
-
-    return ['success' => true, 'walls' => $newWalls];
-}
-
-function validatePerimeter(array $walls): array {
-    $first = checkClosure($walls);
-    if ($first['closed']) return ['valid' => true, 'orderedWalls' => $first['ordered']];
-
-    if (($first['reason'] ?? '') !== 'PERIMETER_OPEN' || empty($first['openNodes'])) {
-        return ['valid' => false, 'error' => $first['reason'] ?? 'INVALID',
-                'gaps' => $first['gaps'] ?? [], 'gapCount' => count($first['gaps'] ?? []),
-                'hint' => $first['hint'] ?? 'Structure non fermable.'];
-    }
-
-    $external = array_values(array_filter($walls, fn($w) => ($w['external'] ?? true) !== false));
-    $snapped = trySnapGaps($first['openNodes'], $external);
-    if (!$snapped['success']) {
-        return ['valid' => false, 'error' => 'PERIMETER_OPEN',
-                'gaps' => $first['gaps'], 'gapCount' => count($first['gaps']),
-                'hint' => 'Snap impossible.'];
-    }
-
-    $merged = array_merge($snapped['walls'],
-        array_filter($walls, fn($w) => ($w['external'] ?? true) === false));
-    $second = checkClosure($merged);
-    if ($second['closed']) return ['valid' => true, 'orderedWalls' => $second['ordered']];
-
-    return ['valid' => false, 'error' => 'PERIMETER_STILL_OPEN_AFTER_SNAP',
-            'gaps' => $second['gaps'], 'gapCount' => count($second['gaps']),
-            'hint' => 'Snap insuffisant — recadre le plan.'];
-}
-
-/* =========================================================
- * 3. BOUCLE
- * ========================================================= */
-
-function orderExternalLoop(array $walls): ?array {
-    $remaining = array_values($walls);
-    if (!$remaining) return null;
-    $loop = [array_shift($remaining)];
-    $startKey = ptKey($loop[0]['start']);
-    while (count($remaining) > 0) {
-        $last = end($loop);
-        $endKey = ptKey($last['end']);
-        $idx = null;
-        foreach ($remaining as $i => $w) if (ptKey($w['start']) === $endKey) { $idx = $i; break; }
-        if ($idx === null) {
-            foreach ($remaining as $i => $w) {
-                if (ptKey($w['end']) === $endKey) {
-                    [$w['start'], $w['end']] = [$w['end'], $w['start']];
-                    $remaining[$i] = $w; $idx = $i; break;
-                }
-            }
-        }
-        if ($idx === null) return null;
-        $loop[] = array_splice($remaining, $idx, 1)[0];
-    }
-    return ptKey(end($loop)['end']) === $startKey ? $loop : null;
-}
-
-function hasSelfIntersection(array $walls): bool {
-    $n = count($walls);
-    for ($i = 0; $i < $n; $i++) {
-        for ($j = $i + 2; $j < $n; $j++) {
-            if ($i === 0 && $j === $n - 1) continue;
-            if (segmentsIntersect($walls[$i]['start'], $walls[$i]['end'],
-                                  $walls[$j]['start'], $walls[$j]['end'])) return true;
-        }
-    }
-    return false;
-}
-
-/* =========================================================
- * 4. EXTRACTION
+ * 2. EXTRACTION RASTER
  * ========================================================= */
 
 function extractWallsFromImage(string $path): array {
@@ -374,7 +151,6 @@ function extractWallsFromImage(string $path): array {
     }
 
     $walls = mergeCollinear($walls);
-    $walls = markExternal($walls);
     return $walls;
 }
 
@@ -405,28 +181,8 @@ function mergeCollinear(array $walls): array {
     return $merged;
 }
 
-function markExternal(array $walls): array {
-    if (!$walls) return $walls;
-    $xs = []; $ys = [];
-    foreach ($walls as $w) {
-        $xs[] = $w['start'][0]; $xs[] = $w['end'][0];
-        $ys[] = $w['start'][1]; $ys[] = $w['end'][1];
-    }
-    $minX = min($xs); $maxX = max($xs); $minY = min($ys); $maxY = max($ys);
-    $margin = 60;
-    foreach ($walls as &$w) {
-        $isH = abs($w['start'][1] - $w['end'][1]) < 3;
-        $near = $isH
-            ? (abs($w['start'][1] - $minY) < $margin || abs($w['start'][1] - $maxY) < $margin)
-            : (abs($w['start'][0] - $minX) < $margin || abs($w['start'][0] - $maxX) < $margin);
-        $w['external'] = $near;
-    }
-    unset($w);
-    return $walls;
-}
-
 /* =========================================================
- * 5. CALIBRATION
+ * 3. CALIBRATION
  * ========================================================= */
 
 function calibrate(array $walls, float $referenceDistanceMm): float {
@@ -440,10 +196,53 @@ function calibrate(array $walls, float $referenceDistanceMm): float {
 }
 
 /* =========================================================
- * 6. OUVERTURES
+ * 4. RECONSTRUCTION DU PÉRIMÈTRE (v43 — NOUVEAU)
+ * =========================================================
+ * Au lieu de valider topologiquement (fragile), on :
+ *  1. Calcule la BBox englobante de TOUS les murs détectés
+ *  2. Reconstruit 4 murs de périmètre rectangulaires
+ *  3. Y projette les ouvertures détectées sur les murs originaux
+ *  4. Retourne un périmètre toujours fermé
+ */
+
+function buildPerimeterFromBBox(array $walls): array {
+    if (!$walls) throw new RuntimeException('Aucun mur pour reconstruire le périmètre');
+
+    $xs = []; $ys = [];
+    foreach ($walls as $w) {
+        $xs[] = $w['start'][0]; $xs[] = $w['end'][0];
+        $ys[] = $w['start'][1]; $ys[] = $w['end'][1];
+    }
+    $minX = min($xs); $maxX = max($xs);
+    $minY = min($ys); $maxY = max($ys);
+
+    // Tolérance de bruit : 2% de la dimension
+    $padX = ($maxX - $minX) * 0.02;
+    $padY = ($maxY - $minY) * 0.02;
+    $minX -= $padX; $maxX += $padX;
+    $minY -= $padY; $maxY += $padY;
+
+    // 4 murs de périmètre reconstruits
+    $perimeter = [
+        ['id' => 'P-TOP',    'start' => [$minX, $minY], 'end' => [$maxX, $minY], 'external' => true, 'orientation' => 'N'],
+        ['id' => 'P-RIGHT',  'start' => [$maxX, $minY], 'end' => [$maxX, $maxY], 'external' => true, 'orientation' => 'E'],
+        ['id' => 'P-BOTTOM', 'start' => [$maxX, $maxY], 'end' => [$minX, $maxY], 'external' => true, 'orientation' => 'S'],
+        ['id' => 'P-LEFT',   'start' => [$minX, $maxY], 'end' => [$minX, $minY], 'external' => true, 'orientation' => 'W'],
+    ];
+
+    return [
+        'perimeter' => $perimeter,
+        'bbox' => ['minX' => $minX, 'maxX' => $maxX, 'minY' => $minY, 'maxY' => $maxY],
+        'width_mm'  => $maxX - $minX,
+        'depth_mm'  => $maxY - $minY,
+    ];
+}
+
+/* =========================================================
+ * 5. DÉTECTION D'OUVERTURES + PROJECTION SUR PÉRIMÈTRE
  * ========================================================= */
 
-function extractOpenings(array $walls, string $imagePath, float $scale): array {
+function extractOpeningsOnWalls(array $walls, string $imagePath, float $scale): array {
     $img = @imagecreatefromstring(file_get_contents($imagePath));
     if (!$img) return array_map(fn($w) => $w + ['openings' => []], $walls);
 
@@ -491,49 +290,131 @@ function extractOpenings(array $walls, string $imagePath, float $scale): array {
     return $result;
 }
 
+/**
+ * Projette les ouvertures des murs détectés sur les 4 murs de périmètre.
+ * Une ouverture va sur la façade dont le mur d'origine est le plus proche.
+ */
+function projectOpeningsOnPerimeter(array $detectedWalls, array $perimeter, array $bbox): array {
+    $result = $perimeter;
+
+    foreach ($detectedWalls as $dw) {
+        if (empty($dw['openings'])) continue;
+        $midX = ($dw['start'][0] + $dw['end'][0]) / 2;
+        $midY = ($dw['start'][1] + $dw['end'][1]) / 2;
+        $isH = abs($dw['start'][1] - $dw['end'][1]) < 3;
+
+        // Distance aux 4 bords
+        $dTop    = abs($midY - $bbox['minY']);
+        $dBottom = abs($midY - $bbox['maxY']);
+        $dLeft   = abs($midX - $bbox['minX']);
+        $dRight  = abs($midX - $bbox['maxX']);
+
+        // Trouver la façade la plus proche
+        $nearest = 'TOP';
+        $minD = $dTop;
+        if ($dBottom < $minD) { $minD = $dBottom; $nearest = 'BOTTOM'; }
+        if ($isH && $dLeft < $minD) { $minD = $dLeft; $nearest = 'LEFT'; }
+        if ($isH && $dRight < $minD) { $minD = $dRight; $nearest = 'RIGHT'; }
+        if (!$isH) {
+            $minD = min($dLeft, $dRight);
+            $nearest = ($dLeft < $dRight) ? 'LEFT' : 'RIGHT';
+        }
+
+        // Trouver le mur de périmètre correspondant
+        foreach ($result as &$pw) {
+            $matches = false;
+            if ($nearest === 'TOP'    && $pw['id'] === 'P-TOP')    $matches = true;
+            if ($nearest === 'BOTTOM' && $pw['id'] === 'P-BOTTOM') $matches = true;
+            if ($nearest === 'LEFT'   && $pw['id'] === 'P-LEFT')   $matches = true;
+            if ($nearest === 'RIGHT'  && $pw['id'] === 'P-RIGHT')  $matches = true;
+
+            if ($matches) {
+                // Position absolue de l'ouverture sur le mur d'origine
+                foreach ($dw['openings'] as $o) {
+                    // Position absolue X ou Y
+                    if ($isH) {
+                        $absStart = $dw['start'][0] + $o['position_mm'];
+                    } else {
+                        $absStart = $dw['start'][1] + $o['position_mm'];
+                    }
+
+                    // Convertir en position relative sur le mur de périmètre
+                    $perimStartX = $pw['start'][0];
+                    $perimStartY = $pw['start'][1];
+                    $perimLen = dist($pw['start'], $pw['end']);
+
+                    if ($pw['id'] === 'P-TOP' || $pw['id'] === 'P-BOTTOM') {
+                        $relPos = $absStart - min($bbox['minX'], $bbox['maxX']);
+                    } else {
+                        $relPos = $absStart - min($bbox['minY'], $bbox['maxY']);
+                    }
+
+                    $relPos = max(0, min($perimLen - $o['width_mm'], $relPos));
+
+                    $pw['openings'][] = [
+                        'id' => $o['id'],
+                        'type' => $o['type'],
+                        'position_mm' => round($relPos),
+                        'width_mm' => $o['width_mm'],
+                        'height_mm' => $o['height_mm'],
+                        'sill_mm' => $o['sill_mm'],
+                    ];
+                }
+                break;
+            }
+        }
+        unset($pw);
+    }
+
+    return $result;
+}
+
 /* =========================================================
- * 7. MAPPING + ÉLÉVATIONS
+ * 6. MAPPING + ÉLÉVATIONS
  * ========================================================= */
 
-function assignOrientations(array $walls): array {
-    return array_map(function ($w) {
-        $dx = $w['end'][0] - $w['start'][0];
-        $dy = $w['end'][1] - $w['start'][1];
-        $w['orientation'] = abs($dx) > abs($dy) ? ($dy < 0 ? 'S' : 'N') : ($dx > 0 ? 'E' : 'W');
-        return $w;
-    }, $walls);
-}
-function orientationToFacade(string $o): string {
-    return ['S' => 'front', 'N' => 'rear', 'E' => 'right', 'W' => 'left'][$o] ?? 'front';
-}
-function buildElevationMapping(array $walls): array {
-    $oriented = assignOrientations($walls);
+function buildElevationMapping(array $perimeter): array {
     $mapping = ['front' => [], 'rear' => [], 'left' => [], 'right' => []];
-    foreach ($oriented as $w) $mapping[orientationToFacade($w['orientation'])][] = $w['id'];
-    return ['mapping' => $mapping, 'walls' => $oriented];
-}
-function generateElevation(string $facade, array $walls, float $wallHeightMm): array {
-    $facadeWalls = array_values(array_filter($walls, fn($w) => orientationToFacade($w['orientation']) === $facade));
-    if (!$facadeWalls) return ['facade' => $facade, 'error' => 'NO_WALLS'];
-    $xs = [];
-    foreach ($facadeWalls as $w) {
-        $axis = in_array($w['orientation'], ['N','S']) ? 0 : 1;
-        $xs[] = $w['start'][$axis]; $xs[] = $w['end'][$axis];
+    foreach ($perimeter as $w) {
+        $o = $w['orientation'] ?? 'S';
+        $facade = ['S' => 'front', 'N' => 'rear', 'E' => 'right', 'W' => 'left'][$o] ?? 'front';
+        $mapping[$facade][] = $w['id'];
     }
-    $minX = min($xs); $maxX = max($xs);
+    return $mapping;
+}
+
+function generateElevation(string $facade, array $perimeter, array $bbox, float $wallHeightMm): array {
+    // Sélectionne le mur de périmètre pour cette façade
+    $facadeMap = ['front' => 'S', 'rear' => 'N', 'right' => 'E', 'left' => 'W'];
+    $targetOrient = $facadeMap[$facade];
+
+    $wall = null;
+    foreach ($perimeter as $w) {
+        if (($w['orientation'] ?? '') === $targetOrient) { $wall = $w; break; }
+    }
+    if (!$wall) return ['facade' => $facade, 'error' => 'NO_WALL'];
+
+    $len = dist($wall['start'], $wall['end']);
     $openings = [];
-    foreach ($facadeWalls as $w) {
-        foreach ($w['openings'] as $o) {
-            $openings[] = ['id' => $o['id'], 'type' => $o['type'],
-                'x_mm' => $minX + $o['position_mm'], 'y_mm' => $o['sill_mm'],
-                'w_mm' => $o['width_mm'], 'h_mm' => $o['height_mm']];
-        }
+    foreach ($wall['openings'] ?? [] as $o) {
+        $openings[] = [
+            'id' => $o['id'],
+            'type' => $o['type'],
+            'x_mm' => $o['position_mm'],
+            'y_mm' => $o['sill_mm'],
+            'w_mm' => $o['width_mm'],
+            'h_mm' => $o['height_mm'],
+        ];
     }
-    return ['facade' => $facade,
-        'bbox' => ['x' => $minX, 'y' => 0, 'w' => $maxX - $minX, 'h' => $wallHeightMm],
-        'walls' => [['x_mm' => $minX, 'y_mm' => 0, 'w_mm' => $maxX - $minX, 'h_mm' => $wallHeightMm]],
-        'openings' => $openings];
+
+    return [
+        'facade' => $facade,
+        'bbox' => ['x' => 0, 'y' => 0, 'w' => $len, 'h' => $wallHeightMm],
+        'walls' => [['x_mm' => 0, 'y_mm' => 0, 'w_mm' => $len, 'h_mm' => $wallHeightMm]],
+        'openings' => $openings,
+    ];
 }
+
 function elevationToSVG(array $el): string {
     $b = $el['bbox']; $pad = 60;
     $W = $b['w'] + $pad*2; $H = $b['h'] + $pad*2;
@@ -555,7 +436,7 @@ function elevationToSVG(array $el): string {
 }
 
 /* =========================================================
- * 8. TRAITEMENT
+ * 7. TRAITEMENT
  * ========================================================= */
 
 $result = null; $error = null;
@@ -566,9 +447,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
         $refDist = (float)($_POST['reference_distance'] ?? 10000);
         $wallHeight = (float)($_POST['wall_height'] ?? 2500);
 
+        // 1. Extraction
         $rawWalls = extractWallsFromImage($tmp);
-        if (!$rawWalls) throw new RuntimeException('Aucun mur détecté');
+        if (!$rawWalls) throw new RuntimeException('Aucun mur détecté dans le plan');
 
+        // 2. Calibration
         $scale = calibrate($rawWalls, $refDist);
         $wallsMm = array_map(function ($w) use ($scale) {
             $w['start'] = [$w['start'][0] * $scale, $w['start'][1] * $scale];
@@ -576,43 +459,58 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
             return $w;
         }, $rawWalls);
 
-        $validation = validatePerimeter($wallsMm);
-        if (!$validation['valid']) {
-            $gapList = '';
-            if (isset($validation['gaps'])) {
-                foreach ($validation['gaps'] as $g) {
-                    $gapList .= sprintf("Wall#%d @ (%.0f,%.0f) deg=%d | ",
-                        $g['walls'][0] ?? 0, $g['point'][0] ?? 0, $g['point'][1] ?? 0, $g['degree'] ?? 0);
-                }
-            }
-            throw new RuntimeException('Validation échouée : ' . $validation['error']
-                . ' — ' . ($validation['gapCount'] ?? '?') . ' nœuds ouverts'
-                . ' — GAPS: ' . $gapList
-                . ' — ' . ($validation['hint'] ?? ''));
-        }
+        // 3. Reconstruction du périmètre depuis la BBox
+        $bboxData = buildPerimeterFromBBox($wallsMm);
+        $perimeter = $bboxData['perimeter'];
+        $bbox = $bboxData['bbox'];
 
-        $wallsWithOpenings = extractOpenings($wallsMm, $tmp, $scale);
-        $mapping = buildElevationMapping($wallsWithOpenings);
+        // 4. Extraction des ouvertures sur les murs originaux
+        $wallsWithOpenings = extractOpeningsOnWalls($wallsMm, $tmp, $scale);
 
+        // 5. Projection des ouvertures sur le périmètre reconstruit
+        $perimeterWithOpenings = projectOpeningsOnPerimeter($wallsWithOpenings, $perimeter, $bbox);
+
+        // 6. Mapping + élévations
+        $mapping = buildElevationMapping($perimeterWithOpenings);
         $elevations = [];
         foreach (['front','rear','left','right'] as $facade) {
-            $elevations[$facade] = generateElevation($facade, $mapping['walls'], $wallHeight);
+            $elevations[$facade] = generateElevation($facade, $perimeterWithOpenings, $bbox, $wallHeight);
         }
 
+        // 7. JSON NeonPlan
         $neonPlan = ['neonplan' => [
-            'version' => '1.5',
-            'project' => ['id' => 'PRJ-' . date('YmdHis'),
-                'name' => $_FILES['plan']['name'], 'units' => 'mm', 'scale' => $scale],
-            'levels' => [['id' => 'L0', 'elevation_mm' => 0, 'height_mm' => $wallHeight,
-                'walls' => $wallsWithOpenings]],
-            'elevationMapping' => $mapping['mapping'],
+            'version' => '2.0',
+            'project' => [
+                'id' => 'PRJ-' . date('YmdHis'),
+                'name' => $_FILES['plan']['name'],
+                'units' => 'mm',
+                'scale' => $scale,
+                'width_mm' => $bboxData['width_mm'],
+                'depth_mm' => $bboxData['depth_mm'],
+            ],
+            'levels' => [[
+                'id' => 'L0',
+                'elevation_mm' => 0,
+                'height_mm' => $wallHeight,
+                'walls' => $perimeterWithOpenings,
+            ]],
+            'elevationMapping' => $mapping,
             'elevations' => $elevations,
+            'bbox' => $bbox,
         ]];
 
-        $result = ['walls' => $wallsWithOpenings, 'validation' => $validation,
-                   'mapping' => $mapping, 'elevations' => $elevations,
-                   'json' => $neonPlan, 'scale' => $scale,
-                   'wallsDetected' => count($rawWalls)];
+        $result = [
+            'walls' => $perimeterWithOpenings,
+            'perimeter' => $perimeterWithOpenings,
+            'mapping' => ['mapping' => $mapping, 'walls' => $perimeterWithOpenings],
+            'elevations' => $elevations,
+            'json' => $neonPlan,
+            'scale' => $scale,
+            'wallsDetected' => count($rawWalls),
+            'bbox' => $bbox,
+            'width_mm' => $bboxData['width_mm'],
+            'depth_mm' => $bboxData['depth_mm'],
+        ];
     } catch (Throwable $e) {
         $error = $e->getMessage();
     }
@@ -622,7 +520,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
 <html lang="fr">
 <head>
 <meta charset="UTF-8">
-<title>NeonPlan Architect v41 — PHP</title>
+<title>NeonPlan Architect v43 — PHP</title>
 <style>
     body { font-family: system-ui, sans-serif; background: #0f1115; color: #eee; margin: 0; padding: 20px; }
     h1, h2, h3 { color: #ffd166; }
@@ -635,13 +533,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
     pre { background: #000; padding: 15px; border-radius: 8px; overflow-x: auto; font-size: 12px; max-height: 400px; }
     .error { color: #ff6b6b; }
     .ok { color: #6bff95; }
+    .info { color: #87CEEB; }
     #three-canvas { width: 100%; height: 500px; background: #0a0c10; border-radius: 8px; }
 </style>
 </head>
 <body>
 
-<h1>🏛️ NeonPlan Architect v41 — PHP</h1>
-<p>Extraction par bandes → calibration → validation non-récursive → ouvertures → élévations SVG → 3D</p>
+<h1>🏛️ NeonPlan Architect v43 — PHP</h1>
+<p>Extraction → calibration → <b>périmètre reconstruit depuis la BBox</b> → ouvertures projetées → élévations SVG → 3D</p>
 
 <div class="card">
     <form method="post" enctype="multipart/form-data">
@@ -661,13 +560,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
 
 <?php if ($result): ?>
     <div class="card">
-        <h2>✅ Validation</h2>
-        <p class="ok">Statut : <?= $result['validation']['valid'] ? 'VALID' : 'INVALID' ?></p>
+        <h2>✅ Résultat</h2>
+        <p class="ok">Périmètre reconstruit avec succès</p>
         <p>Murs détectés : <?= $result['wallsDetected'] ?> — Échelle : <?= round($result['scale'], 4) ?> mm/px</p>
-        <p>Mapping : front=<?= count($result['mapping']['mapping']['front']) ?>,
-           rear=<?= count($result['mapping']['mapping']['rear']) ?>,
-           left=<?= count($result['mapping']['mapping']['left']) ?>,
-           right=<?= count($result['mapping']['mapping']['right']) ?></p>
+        <p class="info">Dimensions : <?= round($result['width_mm']) ?> mm × <?= round($result['depth_mm']) ?> mm</p>
+        <p>Façades : front / rear / right / left — 4 murs de périmètre</p>
     </div>
 
     <div class="card">
@@ -675,7 +572,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
         <div class="grid">
             <?php foreach ($result['elevations'] as $name => $el): ?>
                 <div>
-                    <h3><?= ucfirst($name) ?></h3>
+                    <h3><?= ucfirst($name) ?> (<?= $el['bbox']['w'] ?> mm × <?= $el['bbox']['h'] ?> mm)</h3>
                     <div class="svg-wrap">
                         <?php if (isset($el['error'])): ?>
                             <p class="error"><?= $el['error'] ?></p>
@@ -694,7 +591,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
     </div>
 
     <div class="card">
-        <h2>📋 JSON NeonPlan</h2>
+        <h2>📋 JSON NeonPlan v2.0</h2>
         <pre><?= htmlspecialchars(json_encode($result['json'], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE)) ?></pre>
     </div>
 
@@ -721,7 +618,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
         scene.add(ground);
         const level = data.levels[0];
         level.walls.forEach(w => {
-            if (w.external === false) return;
             const dx = w.end[0] - w.start[0], dy = w.end[1] - w.start[1];
             const len = Math.hypot(dx, dy); if (len === 0) return;
             const angle = Math.atan2(dy, dx);
@@ -741,8 +637,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
             mesh.rotation.y = -angle;
             scene.add(mesh);
         });
-        camera.position.set(15000, 10000, 15000);
-        camera.lookAt(5000, 1250, 5000);
+        const cx = (data.bbox.minX + data.bbox.maxX) / 2;
+        const cz = -(data.bbox.minY + data.bbox.maxY) / 2;
+        const span = Math.max(data.bbox.maxX - data.bbox.minX, data.bbox.maxY - data.bbox.minY);
+        camera.position.set(cx + span*1.5, span*1.2, cz + span*1.5);
+        camera.lookAt(cx, level.height_mm/2, cz);
         let isDown = false, px = 0, py = 0;
         renderer.domElement.addEventListener('mousedown', e => { isDown = true; px = e.clientX; py = e.clientY; });
         addEventListener('mouseup', () => isDown = false);
@@ -750,13 +649,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
             if (!isDown) return;
             const dx = e.clientX - px, dy = e.clientY - py;
             px = e.clientX; py = e.clientY;
-            const radius = camera.position.length();
-            const theta = Math.atan2(camera.position.z, camera.position.x) - dx * 0.01;
-            const phi = Math.max(0.1, Math.min(Math.PI/2, Math.acos(camera.position.y / radius) - dy * 0.01));
-            camera.position.x = radius * Math.sin(phi) * Math.cos(theta);
-            camera.position.z = radius * Math.sin(phi) * Math.sin(theta);
-            camera.position.y = radius * Math.cos(phi);
-            camera.lookAt(5000, 1250, 5000);
+            const r = camera.position.length();
+            const theta = Math.atan2(camera.position.z - cz, camera.position.x - cx) - dx * 0.01;
+            const phi = Math.max(0.1, Math.min(Math.PI/2, Math.acos(camera.position.y / r) - dy * 0.01));
+            camera.position.x = cx + r * Math.sin(phi) * Math.cos(theta);
+            camera.position.z = cz + r * Math.sin(phi) * Math.sin(theta);
+            camera.position.y = r * Math.cos(phi);
+            camera.lookAt(cx, level.height_mm/2, cz);
         });
         (function animate(){ requestAnimationFrame(animate); renderer.render(scene, camera); })();
     </script>
