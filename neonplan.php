@@ -1,14 +1,7 @@
 <?php
 /**
- * NeonPlan Architect v40 — Application PHP autonome
+ * NeonPlan Architect v41 — Application PHP autonome
  * PHP 8.1+ requis, extension GD activée.
- *
- * Corrige :
- *  - trySnapGaps() projette les nœuds ouverts sur le SEGMENT le plus proche
- *    (plus seulement sur un autre nœud ouvert) → ferme les gaps de coins
- *  - checkClosure() rétrograde en interne les murs orphelins (extrémités
- *    qui ne touchent aucun autre mur) → Wall#6 ne casse plus le périmètre
- *  - Aucune récursion (checkClosure ↔ trySnapGaps strictement séparés)
  */
 
 declare(strict_types=1);
@@ -17,7 +10,7 @@ error_reporting(E_ALL);
 ini_set('display_errors', '1');
 
 /* =========================================================
- * 1. GÉOMÉTRIE — utilitaires
+ * 1. GÉOMÉTRIE
  * ========================================================= */
 
 function ptKey(array $p, float $eps = 2.0): string {
@@ -50,35 +43,46 @@ function segmentsIntersect(array $p1, array $p2, array $p3, array $p4): bool {
 }
 
 /* =========================================================
- * 2. FERMETURE DE BOUCLE — SANS récursion
+ * 2. FERMETURE DE BOUCLE (NON RÉCURSIVE)
  * ========================================================= */
 
 function checkClosure(array $walls): array {
-    // --- ÉTAPE A : rétrograder en interne les murs orphelins ---
-    // Un mur orphelin = au moins une extrémité ne touche aucun autre mur.
+    $xs = []; $ys = [];
+    foreach ($walls as $w) {
+        $xs[] = $w['start'][0]; $xs[] = $w['end'][0];
+        $ys[] = $w['start'][1]; $ys[] = $w['end'][1];
+    }
+    $diag = max(
+        empty($xs) ? 1 : (max($xs) - min($xs)),
+        empty($ys) ? 1 : (max($ys) - min($ys))
+    );
+    $longThreshold = 0.20 * $diag;
+    $touchTol = 250;
+
+    // Demote orphans (uniquement les murs COURTS qui ne touchent rien)
     $filtered = [];
     foreach ($walls as $w) {
         if (($w['external'] ?? true) === false) { $filtered[] = $w; continue; }
-        $startTouches = false; $endTouches = false;
+        $len = dist($w['start'], $w['end']);
+        if ($len >= $longThreshold) { $filtered[] = $w; continue; }
+        $touches = false;
         foreach ($walls as $o) {
             if ($o['id'] === $w['id']) continue;
-            if (pointToSegmentDistance($w['start'], $o['start'], $o['end']) < 10) $startTouches = true;
-            if (pointToSegmentDistance($w['end'],   $o['start'], $o['end']) < 10) $endTouches = true;
-            if ($startTouches && $endTouches) break;
+            if (pointToSegmentDistance($w['start'], $o['start'], $o['end']) < $touchTol
+             || pointToSegmentDistance($w['end'],   $o['start'], $o['end']) < $touchTol) {
+                $touches = true; break;
+            }
         }
-        if ($startTouches && $endTouches) {
-            $filtered[] = $w;
-        } else {
-            $w['external'] = false;
-            $filtered[] = $w;
-        }
+        if ($touches) $filtered[] = $w;
+        else { $w['external'] = false; $filtered[] = $w; }
     }
     $walls = $filtered;
 
     $external = array_values(array_filter($walls, fn($w) => ($w['external'] ?? true) !== false));
     if (count($external) < 3) {
         return ['closed' => false, 'ordered' => null, 'gaps' => [], 'openNodes' => [],
-                'reason' => 'TOO_FEW_EXTERNAL_WALLS'];
+                'reason' => 'TOO_FEW_EXTERNAL_WALLS',
+                'hint' => 'Externes : ' . count($external) . '/' . count($walls)];
     }
 
     $nodes = [];
@@ -98,13 +102,12 @@ function checkClosure(array $walls): array {
         }
     }
 
-    // T-junctions : un nœud deg=1 qui tombe sur un autre segment est fermé
     $realOpen = [];
     foreach ($openNodes as $n) {
         $onWall = false;
         foreach ($external as $w) {
             if (in_array($w['id'], $n['walls'])) continue;
-            if (pointToSegmentDistance($n['point'], $w['start'], $w['end']) < 10) {
+            if (pointToSegmentDistance($n['point'], $w['start'], $w['end']) < $touchTol) {
                 $onWall = true; break;
             }
         }
@@ -130,13 +133,6 @@ function checkClosure(array $walls): array {
     return ['closed' => true, 'ordered' => $ordered, 'gaps' => [], 'openNodes' => []];
 }
 
-/**
- * Snap en deux temps :
- *  1) fusionner les nœuds ouverts proches entre eux (moyenne)
- *  2) projeter les nœuds non fusionnés sur le SEGMENT le plus proche
- *     (permet de fermer un coin où le mur déborde d'un autre mur de quelques px)
- * Ne rappelle JAMAIS checkClosure ni validatePerimeter.
- */
 function trySnapGaps(array $openNodes, array $walls): array {
     if (count($openNodes) < 1) return ['success' => false, 'walls' => $walls];
 
@@ -144,11 +140,10 @@ function trySnapGaps(array $openNodes, array $walls): array {
     foreach ($walls as $w) {
         $maxCoord = max($maxCoord, $w['start'][0], $w['start'][1], $w['end'][0], $w['end'][1]);
     }
-    $SNAP_TOL = max(150, $maxCoord * 0.05);
+    $SNAP_TOL = max(300, $maxCoord * 0.05);
 
     $newWalls = json_decode(json_encode($walls), true);
 
-    // Étape 1 : regroupement de nœuds ouverts proches
     $merged = [];
     foreach ($openNodes as $n) {
         $found = false;
@@ -170,7 +165,7 @@ function trySnapGaps(array $openNodes, array $walls): array {
         }
     }
 
-    // Étape 2 : projection sur segment le plus proche si pas déjà fusionné
+    // Projection sur le segment le plus proche pour les non-groupés
     foreach ($merged as &$m) {
         if (count($m['keys']) > 1) continue;
         $pt = $m['point'];
@@ -188,15 +183,11 @@ function trySnapGaps(array $openNodes, array $walls): array {
     }
     unset($m);
 
-    // Appliquer les nouveaux points
     foreach ($newWalls as &$w) {
         foreach (['start', 'end'] as $k) {
             $key = ptKey($w[$k]);
             foreach ($merged as $m) {
-                if (in_array($key, $m['keys'], true)) {
-                    $w[$k] = $m['point'];
-                    break;
-                }
+                if (in_array($key, $m['keys'], true)) { $w[$k] = $m['point']; break; }
             }
         }
     }
@@ -207,14 +198,12 @@ function trySnapGaps(array $openNodes, array $walls): array {
 
 function validatePerimeter(array $walls): array {
     $first = checkClosure($walls);
-    if ($first['closed']) {
-        return ['valid' => true, 'orderedWalls' => $first['ordered']];
-    }
+    if ($first['closed']) return ['valid' => true, 'orderedWalls' => $first['ordered']];
 
     if (($first['reason'] ?? '') !== 'PERIMETER_OPEN' || empty($first['openNodes'])) {
         return ['valid' => false, 'error' => $first['reason'] ?? 'INVALID',
                 'gaps' => $first['gaps'] ?? [], 'gapCount' => count($first['gaps'] ?? []),
-                'hint' => 'Structure non fermable.'];
+                'hint' => $first['hint'] ?? 'Structure non fermable.'];
     }
 
     $external = array_values(array_filter($walls, fn($w) => ($w['external'] ?? true) !== false));
@@ -228,9 +217,7 @@ function validatePerimeter(array $walls): array {
     $merged = array_merge($snapped['walls'],
         array_filter($walls, fn($w) => ($w['external'] ?? true) === false));
     $second = checkClosure($merged);
-    if ($second['closed']) {
-        return ['valid' => true, 'orderedWalls' => $second['ordered']];
-    }
+    if ($second['closed']) return ['valid' => true, 'orderedWalls' => $second['ordered']];
 
     return ['valid' => false, 'error' => 'PERIMETER_STILL_OPEN_AFTER_SNAP',
             'gaps' => $second['gaps'], 'gapCount' => count($second['gaps']),
@@ -238,7 +225,7 @@ function validatePerimeter(array $walls): array {
 }
 
 /* =========================================================
- * 3. UTILITAIRES DE BOUCLE
+ * 3. BOUCLE
  * ========================================================= */
 
 function orderExternalLoop(array $walls): ?array {
@@ -278,7 +265,7 @@ function hasSelfIntersection(array $walls): bool {
 }
 
 /* =========================================================
- * 4. EXTRACTION RASTER
+ * 4. EXTRACTION
  * ========================================================= */
 
 function extractWallsFromImage(string $path): array {
@@ -426,7 +413,7 @@ function markExternal(array $walls): array {
         $ys[] = $w['start'][1]; $ys[] = $w['end'][1];
     }
     $minX = min($xs); $maxX = max($xs); $minY = min($ys); $maxY = max($ys);
-    $margin = 40;
+    $margin = 60;
     foreach ($walls as &$w) {
         $isH = abs($w['start'][1] - $w['end'][1]) < 3;
         $near = $isH
@@ -453,7 +440,7 @@ function calibrate(array $walls, float $referenceDistanceMm): float {
 }
 
 /* =========================================================
- * 6. DÉTECTION D'OUVERTURES
+ * 6. OUVERTURES
  * ========================================================= */
 
 function extractOpenings(array $walls, string $imagePath, float $scale): array {
@@ -505,7 +492,7 @@ function extractOpenings(array $walls, string $imagePath, float $scale): array {
 }
 
 /* =========================================================
- * 7. MAPPING MUR → ÉLÉVATION
+ * 7. MAPPING + ÉLÉVATIONS
  * ========================================================= */
 
 function assignOrientations(array $walls): array {
@@ -613,7 +600,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
         }
 
         $neonPlan = ['neonplan' => [
-            'version' => '1.4',
+            'version' => '1.5',
             'project' => ['id' => 'PRJ-' . date('YmdHis'),
                 'name' => $_FILES['plan']['name'], 'units' => 'mm', 'scale' => $scale],
             'levels' => [['id' => 'L0', 'elevation_mm' => 0, 'height_mm' => $wallHeight,
@@ -635,7 +622,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
 <html lang="fr">
 <head>
 <meta charset="UTF-8">
-<title>NeonPlan Architect v40 — PHP</title>
+<title>NeonPlan Architect v41 — PHP</title>
 <style>
     body { font-family: system-ui, sans-serif; background: #0f1115; color: #eee; margin: 0; padding: 20px; }
     h1, h2, h3 { color: #ffd166; }
@@ -653,7 +640,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_FILES['plan']['tmp_name'])
 </head>
 <body>
 
-<h1>🏛️ NeonPlan Architect v40 — PHP</h1>
+<h1>🏛️ NeonPlan Architect v41 — PHP</h1>
 <p>Extraction par bandes → calibration → validation non-récursive → ouvertures → élévations SVG → 3D</p>
 
 <div class="card">
